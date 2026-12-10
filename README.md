@@ -14,4 +14,3 @@ Discordにこんな感じに流れてくる。
 - デフォルトでは`config.toml`を読むが`game-lens.exe ddo.toml`とかやると別ファイルも読めるようになった
 - ハードコードしてた部分を`config.toml`から読むようにしたので汎用ツールになった
 - Gemini Flash Lite系の無料枠が15RPM/500RPDなのでこのツールで使う程度だと無料でいける
-- 単発のスクリーンショット目的だとWGC([wgc](https://github.com/Atliac/wgc))よりGDI([XCap](https://github.com/nashaofu/xcap))の方が気持ち速くかつ圧倒的に安定している
