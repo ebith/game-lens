@@ -73,8 +73,7 @@ async fn castg(
 
         // fs::write("optimized.webp", &webp).unwrap();
 
-        let webp_bytes: &[u8] = &*webp;
-        BASE64_STANDARD.encode(webp_bytes)
+        BASE64_STANDARD.encode(&webp)
     };
 
     client

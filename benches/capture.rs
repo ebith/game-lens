@@ -11,16 +11,15 @@ fn capture_with_gdi() {
 fn criterion_benchmark(c: &mut Criterion) {
     c.bench_function("Capture with GDI", |b| b.iter(|| capture_with_gdi()));
 
-    let item = wgc::new_item_from_monitor(unsafe {
+    let mut wgc = wgc::Wgc::new_from_monitor(unsafe {
         MonitorFromWindow(GetForegroundWindow(), windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST)
-    }).unwrap();
-    let mut wgc = wgc::Wgc::new(item, Default::default()).unwrap();
+    }).unwrap().build().unwrap();
 
     c.bench_function("Capture with WGC", |b| b.iter(|| {
         if let Some(frame_result) = wgc.next() {
             let frame = frame_result.unwrap();
             let frame_size = frame.size().unwrap();
-            let buffer = frame.read_pixels(None).unwrap();
+            let buffer = frame.pixels().unwrap();
             let _image: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(frame_size.width, frame_size.height, buffer).unwrap();
         }
     }));

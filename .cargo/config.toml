@@ -1,0 +1,7 @@
+# MSVC のリンカ/ライブラリアンは %TEMP% に一時ファイルを作る。
+# このリポジトリの外の %TEMP% では Defender のリアルタイムスキャンに
+# 一時ファイルを掴まれて LNK1104 で失敗するため、target 配下に逃がす。
+# target はビルド開始時に必ず作られるので、未作成のディレクトリを指さない。
+[env]
+TMP = { value = "target", relative = true, force = true }
+TEMP = { value = "target", relative = true, force = true }
