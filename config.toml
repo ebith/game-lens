@@ -1,9 +1,15 @@
 [core]
 avatar_url = "https://images-ext-1.discordapp.net/external/SfHNcPgzdvapQgglxxfodbDxqC3Z7bTNGdrfsb87FBE/%3Fv%3D1482477394/https/www.ddo.com/images/global/header/ddo-logo-small.png?format=webp&quality=lossless"
-gemini_api_model = "gemini-3.5-flash-lite"
-thinking_level = "medium"
+api_model = "gemini-3.5-flash-lite"
+reasoning_level = "medium"
 loading_message = "翻訳処理中…"
 system_instruction = "提供される画像は『Dungeons & Dragons Online』のスクリーンショットです。翻訳や解説の際はその設定を前提として考慮してください。指示に従い結果を必ず日本語で出力してください。なお、対象が本ゲーム内のものであることは自明であるため、出力文中に『Dungeons & Dragons Online』『DDO』『本作』『ゲーム内では』といったゲーム名やメタ的な前置き・言及を一切含めないでください。解説は世界観内の直接的な説明のみを簡潔に記述してください。"
+
+# OpenCode Go を使う場合: GEMINI_API_KEY を外して OPENCODE_GO_API_KEY を設定し、
+# 上の api_model / reasoning_level を次の値に差し替える。
+# ワークスペースの Privacy 設定で Regions の Global を許可しておくこと。
+# api_model = "deepseek-v4.1-flash"
+# reasoning_level = "low"
 
 [[actions]]
 key = "g"

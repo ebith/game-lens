@@ -1,6 +1,5 @@
 # Game Lens
-ホットキーで画面をキャプチャしてGoogle Gemini APIに投げてOCRと翻訳を行いその結果をDiscordに流すやつ。  
-Dungeons & Dragons Online用として作り始めたがAntigravityとGeminiのお陰で汎用ツールになった。
+ホットキーで画面をキャプチャしてGoogle Gemini APIかOpenCode Goに投げてOCRと翻訳を行いその結果をDiscordに流すやつ。  
 
 こういうゲーム画面で指定のホットキーを押すと、  
 <img src="https://github.com/user-attachments/assets/0efd2e0e-43fe-495f-b713-eecb4369589f"  width="33%"/>
@@ -9,6 +8,8 @@ Discordにこんな感じに流れてくる。
 <img src="https://github.com/user-attachments/assets/6c9549cc-06ec-4e9e-89d4-662ec02325d4" width="33%"/>
 
 ## メモ
+- 環境変数に`GEMINI_API_KEY`があればGemini、なければ`OPENCODE_GO_API_KEY`でOpenCode Goを使う
+- DSV4.1Fはそこそこ待たされるしFlash Liteはちょっと賢さ足りない感じなのでGemini Flashが一番無難そう
 - Flash Liteだとチャット欄の様な雑多な翻訳は苦手だがthinkingLevelをmediumに設定すると少し待つ代わりに安定した
 - 目の前のNPCとかオブジェクトの解説もさせてみたらとても便利になった
 - デフォルトでは`config.toml`を読むが`game-lens.exe ddo.toml`とかやると別ファイルも読めるようになった
