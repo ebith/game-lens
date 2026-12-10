@@ -5,18 +5,19 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::env;
 use std::fs;
+use std::sync::Arc;
 use std::thread;
 use tokio::sync::mpsc;
 use webpx::{Encoder, Unstoppable};
 use win_hotkeys::{HotkeyManager, VKey};
 use xcap::Monitor;
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Debug)]
 struct Config {
     core: Core,
     actions: Vec<Action>,
 }
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Debug)]
 struct Core {
     avatar_url: String,
     gemini_api_model: String,
@@ -25,7 +26,7 @@ struct Core {
     system_instruction: String,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Debug)]
 struct DiscordMessageConfig {
     username: String,
     content_key: String,
@@ -33,7 +34,7 @@ struct DiscordMessageConfig {
     as_markdown_list: bool,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Debug)]
 struct Action {
     key: String,
     modifiers: Vec<String>,
@@ -42,19 +43,7 @@ struct Action {
     discord_messages: Vec<DiscordMessageConfig>,
 }
 
-async fn castg(
-    client: &Client,
-    api_key: &str,
-    webhook_url: &str,
-    avatar_url: &str,
-    api_model: &str,
-    thinking_level: &str,
-    loading_message: &str,
-    system_instruction: &str,
-    prompt: &str,
-    response_schema: &Value,
-    discord_messages: &[DiscordMessageConfig],
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn castg(client: &Client, api_key: &str, webhook_url: &str, core: &Core, action: &Action) -> Result<(), Box<dyn std::error::Error>> {
     let base64_image = {
         let monitors = Monitor::all()?;
         if monitors.is_empty() {
@@ -80,8 +69,8 @@ async fn castg(
         .post(webhook_url)
         .json(&json!({
             "username": "Game Lens",
-            "content": loading_message,
-            "avatar_url": avatar_url,
+            "content": core.loading_message,
+            "avatar_url": core.avatar_url,
         }))
         .send()
         .await?;
@@ -89,19 +78,19 @@ async fn castg(
     let payload = json!({
         "systemInstruction": {
             "parts": [
-                { "text": system_instruction }
+                { "text": core.system_instruction }
             ]
         },
         "generationConfig": {
             "responseMimeType": "application/json",
-            "responseSchema": response_schema,
+            "responseSchema": action.response_schema,
             "thinkingConfig": {
-                "thinkingLevel": thinking_level
+                "thinkingLevel": core.thinking_level
             }
         },
         "contents":[{
             "parts":[
-                {"text": prompt},
+                {"text": action.prompt},
                 {
                     "inlineData": {
                         "mimeType": "image/webp",
@@ -115,20 +104,20 @@ async fn castg(
 
     let url = format!(
         "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-        api_model, api_key
+        core.gemini_api_model, api_key
     );
     let response: serde_json::Value = client.post(&url).json(&payload).send().await?.json().await?;
     if let Some(text) = response["candidates"][0]["content"]["parts"][0]["text"].as_str() {
         match serde_json::from_str::<serde_json::Value>(text) {
             Ok(parsed) => {
-                for msg_config in discord_messages {
+                for msg_config in &action.discord_messages {
                     let mut username = msg_config.username.clone();
                     if username.starts_with('$') {
                         let key = &username[1..];
-                        if let Some(val) = parsed.get(key) {
-                            if let Some(s) = val.as_str() {
-                                username = s.to_string();
-                            }
+                        if let Some(val) = parsed.get(key)
+                            && let Some(s) = val.as_str()
+                        {
+                            username = s.to_string();
                         }
                     }
 
@@ -157,7 +146,7 @@ async fn castg(
                         .json(&json!({
                             "username": username,
                             "content": content,
-                            "avatar_url": avatar_url
+                            "avatar_url": core.avatar_url
                         }))
                         .send()
                         .await?;
@@ -203,7 +192,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (tx, mut rx) = mpsc::channel::<usize>(10);
 
-    let config_clone = config.clone();
+    let config = Arc::new(config);
+
+    let config_clone = Arc::clone(&config);
     thread::spawn(move || {
         let mut hkm = HotkeyManager::new();
 
@@ -245,39 +236,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     while let Some(index) = rx.recv().await {
         println!("翻訳処理開始");
 
-        if let Some(action) = config.actions.get(index) {
-            let client_clone = client.clone();
-            let key = api_key.clone();
-            let webhook = webhook_url.clone();
-            let avatar_url = config.core.avatar_url.clone();
-            let model = config.core.gemini_api_model.clone();
-            let thinking_level = config.core.thinking_level.clone();
-            let loading_msg = config.core.loading_message.clone();
-            let sys_inst = config.core.system_instruction.clone();
-            let prompt = action.prompt.clone();
-            let response_schema = action.response_schema.clone();
-            let discord_messages = action.discord_messages.clone();
-
-            tokio::spawn(async move {
-                if let Err(e) = castg(
-                    &client_clone,
-                    &key,
-                    &webhook,
-                    &avatar_url,
-                    &model,
-                    &thinking_level,
-                    &loading_msg,
-                    &sys_inst,
-                    &prompt,
-                    &response_schema,
-                    &discord_messages,
-                )
-                .await
-                {
-                    eprintln!("実行エラー: {}", e);
-                }
-            });
+        if config.actions.get(index).is_none() {
+            continue;
         }
+
+        let client = client.clone();
+        let api_key = api_key.clone();
+        let webhook_url = webhook_url.clone();
+        let config = Arc::clone(&config);
+
+        tokio::spawn(async move {
+            if let Err(e) = castg(&client, &api_key, &webhook_url, &config.core, &config.actions[index]).await {
+                eprintln!("実行エラー: {}", e);
+            }
+        });
     }
 
     Ok(())
