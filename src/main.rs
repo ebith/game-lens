@@ -7,6 +7,7 @@ use std::env;
 use std::fs;
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use webpx::{Encoder, Unstoppable};
 use win_hotkeys::{HotkeyManager, VKey};
@@ -79,6 +80,100 @@ impl ApiConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Pricing {
+    prompt_usd_per_token: f64,
+    completion_usd_per_token: f64,
+    usd_jpy: f64,
+}
+
+impl Pricing {
+    fn cost_yen(&self, prompt_tokens: u64, output_tokens: u64) -> f64 {
+        (prompt_tokens as f64 * self.prompt_usd_per_token + output_tokens as f64 * self.completion_usd_per_token) * self.usd_jpy
+    }
+}
+
+async fn fetch_model_pricing(client: &Client, model: &str) -> Result<(f64, f64), String> {
+    let model_id = format!("google/{}", model);
+    let mut url = reqwest::Url::parse("https://openrouter.ai/api/v1/models").expect("OpenRouter の URL が無効");
+    url.query_pairs_mut().append_pair("q", model);
+    let response = client
+        .get(url)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|e| format!("OpenRouter の価格を取得できなかった ({}): {}", model_id, e))?;
+    if !response.status().is_success() {
+        return Err(format!("OpenRouter の価格取得が {} を返した ({})", response.status(), model_id));
+    }
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|e| format!("OpenRouter の価格レスポンスを解釈できなかった ({}): {}", model_id, e))?;
+    model_price(&body, &model_id)
+}
+
+fn model_price(body: &Value, model_id: &str) -> Result<(f64, f64), String> {
+    let pricing = body["data"]
+        .as_array()
+        .and_then(|models| models.iter().find(|model| model["id"].as_str() == Some(model_id)))
+        .map(|model| &model["pricing"])
+        .ok_or_else(|| format!("OpenRouter に {} の価格が見つからなかった", model_id))?;
+    let prompt =
+        parse_usd_per_token(&pricing["prompt"]).ok_or_else(|| format!("OpenRouter の {} の入力単価を解釈できなかった", model_id))?;
+    let completion =
+        parse_usd_per_token(&pricing["completion"]).ok_or_else(|| format!("OpenRouter の {} の出力単価を解釈できなかった", model_id))?;
+    Ok((prompt, completion))
+}
+
+fn parse_usd_per_token(value: &Value) -> Option<f64> {
+    let price: f64 = value.as_str()?.parse().ok()?;
+    (price.is_finite() && price >= 0.0).then_some(price)
+}
+
+async fn fetch_usd_jpy(client: &Client) -> Result<f64, String> {
+    let response = client
+        .get("https://api.frankfurter.dev/v2/rate/usd/jpy")
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|e| format!("Frankfurter の為替レートを取得できなかった: {}", e))?;
+    if !response.status().is_success() {
+        return Err(format!("Frankfurter の為替レート取得が {} を返した", response.status()));
+    }
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|e| format!("Frankfurter の為替レートを解釈できなかった: {}", e))?;
+    body["rate"]
+        .as_f64()
+        .filter(|rate| rate.is_finite() && *rate > 0.0)
+        .ok_or_else(|| "Frankfurter の USD/JPY レートを解釈できなかった".to_string())
+}
+
+async fn fetch_pricing(client: &Client, model: &str) -> Option<Pricing> {
+    let (model_pricing, usd_jpy) = tokio::join!(fetch_model_pricing(client, model), fetch_usd_jpy(client));
+    let (prompt_usd_per_token, completion_usd_per_token) = match model_pricing {
+        Ok(pricing) => pricing,
+        Err(error) => {
+            eprintln!("金額は表示しない: {}", error);
+            return None;
+        }
+    };
+    let usd_jpy = match usd_jpy {
+        Ok(rate) => rate,
+        Err(error) => {
+            eprintln!("金額は表示しない: {}", error);
+            return None;
+        }
+    };
+    Some(Pricing {
+        prompt_usd_per_token,
+        completion_usd_per_token,
+        usd_jpy,
+    })
+}
+
 #[derive(Deserialize, Debug)]
 struct DiscordMessageConfig {
     username: String,
@@ -102,6 +197,7 @@ async fn castg(
     webhook_url: &str,
     core: &Core,
     action: &Action,
+    pricing: Option<Pricing>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let base64_image = {
         let monitors = Monitor::all()?;
@@ -167,6 +263,22 @@ async fn castg(
         request = request.header("x-goog-api-key", api_key);
     }
     let response: serde_json::Value = request.send().await?.json().await?;
+    let usage = &response["usageMetadata"];
+    if usage.is_object() {
+        let prompt_tokens = usage["promptTokenCount"].as_u64().unwrap_or(0);
+        let candidate_tokens = usage["candidatesTokenCount"].as_u64().unwrap_or(0);
+        let thought_tokens = usage["thoughtsTokenCount"].as_u64().unwrap_or(0);
+        let total_tokens = usage["totalTokenCount"].as_u64().unwrap_or(0);
+        let mut message = format!(
+            "トークン使用量: 入力: {}, 出力: {}, 思考: {}, 合計: {}",
+            prompt_tokens, candidate_tokens, thought_tokens, total_tokens
+        );
+        if let Some(pricing) = pricing {
+            let output_tokens = candidate_tokens.saturating_add(thought_tokens);
+            message.push_str(&format!(", 概算: ¥{:.2}", pricing.cost_yen(prompt_tokens, output_tokens)));
+        }
+        println!("{}", message);
+    }
     if let Some(text) = response["candidates"][0]["content"]["parts"][0]["text"].as_str() {
         match serde_json::from_str::<serde_json::Value>(text) {
             Ok(parsed) => {
@@ -214,14 +326,6 @@ async fn castg(
                         .send()
                         .await?;
                 }
-
-                println!(
-                    "トークン使用量: 入力: {:?}, 出力: {:?}, 思考: {:?}, 合計: {:?}",
-                    response["usageMetadata"]["promptTokenCount"].to_string(),
-                    response["usageMetadata"]["candidatesTokenCount"].to_string(),
-                    response["usageMetadata"]["thoughtsTokenCount"].to_string(),
-                    response["usageMetadata"]["totalTokenCount"].to_string(),
-                );
             }
             Err(e) => {
                 println!("JSONのパースに失敗した: {}", e);
@@ -241,6 +345,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     });
     let webhook_url = env::var("DISCORD_WEBHOOK_URL").expect("環境変数 DISCORD_WEBHOOK_URLが空っぽだぞ");
+    let free_tier = matches!(&api, ApiConfig::Gemini { .. }) && env::var("GEMINI_FREE_TIER").is_ok_and(|value| value == "1");
 
     let args: Vec<String> = env::args().collect();
     let config_path = if args.len() > 1 { &args[1] } else { "config.toml" };
@@ -300,6 +405,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         hkm.event_loop();
     });
 
+    let pricing = if free_tier {
+        // 無料枠では課金されないため、単価とレートの取得を省いて0円として扱う
+        Some(Pricing {
+            prompt_usd_per_token: 0.0,
+            completion_usd_per_token: 0.0,
+            usd_jpy: 1.0,
+        })
+    } else {
+        fetch_pricing(&client, &config.core.gemini_api_model).await
+    };
+
     while let Some(index) = rx.recv().await {
         println!("翻訳処理開始");
 
@@ -313,7 +429,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let config = Arc::clone(&config);
 
         tokio::spawn(async move {
-            if let Err(e) = castg(&client, &api, &webhook_url, &config.core, &config.actions[index]).await {
+            if let Err(e) = castg(&client, &api, &webhook_url, &config.core, &config.actions[index], pricing).await {
                 eprintln!("実行エラー: {}", e);
             }
         });
