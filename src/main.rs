@@ -26,6 +26,59 @@ struct Core {
     system_instruction: String,
 }
 
+#[derive(Clone)]
+enum ApiConfig {
+    Gemini { api_key: String },
+    AgentPlatform { api_key: String, project_id: String },
+}
+
+impl ApiConfig {
+    fn select(
+        gemini_api_key: Option<String>,
+        agent_platform_api_key: Option<String>,
+        google_cloud_project: Option<String>,
+    ) -> Result<Self, String> {
+        if let Some(api_key) = gemini_api_key.filter(|key| !key.is_empty()) {
+            return Ok(Self::Gemini { api_key });
+        }
+        if let Some(api_key) = agent_platform_api_key.filter(|key| !key.is_empty()) {
+            let project_id = google_cloud_project
+                .filter(|project_id| !project_id.is_empty())
+                .ok_or_else(|| "環境変数 GOOGLE_CLOUD_PROJECT が設定されていません".to_string())?;
+            return Ok(Self::AgentPlatform { api_key, project_id });
+        }
+        Err("環境変数 GEMINI_API_KEY か AGENT_PLATFORM_API_KEY のどちらかを設定してください".to_string())
+    }
+
+    fn from_env() -> Result<Self, String> {
+        Self::select(
+            env::var("GEMINI_API_KEY").ok(),
+            env::var("AGENT_PLATFORM_API_KEY").ok(),
+            env::var("GOOGLE_CLOUD_PROJECT").ok(),
+        )
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Gemini { .. } => "Gemini",
+            Self::AgentPlatform { .. } => "Gemini Enterprise Agent Platform",
+        }
+    }
+
+    fn url(&self, model: &str) -> String {
+        match self {
+            Self::Gemini { api_key } => format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
+                model, api_key
+            ),
+            Self::AgentPlatform { project_id, .. } => format!(
+                "https://aiplatform.googleapis.com/v1/projects/{}/locations/global/publishers/google/models/{}:generateContent",
+                project_id, model
+            ),
+        }
+    }
+}
+
 #[derive(Deserialize, Debug)]
 struct DiscordMessageConfig {
     username: String,
@@ -43,7 +96,13 @@ struct Action {
     discord_messages: Vec<DiscordMessageConfig>,
 }
 
-async fn castg(client: &Client, api_key: &str, webhook_url: &str, core: &Core, action: &Action) -> Result<(), Box<dyn std::error::Error>> {
+async fn castg(
+    client: &Client,
+    api: &ApiConfig,
+    webhook_url: &str,
+    core: &Core,
+    action: &Action,
+) -> Result<(), Box<dyn std::error::Error>> {
     let base64_image = {
         let monitors = Monitor::all()?;
         if monitors.is_empty() {
@@ -89,6 +148,7 @@ async fn castg(client: &Client, api_key: &str, webhook_url: &str, core: &Core, a
             }
         },
         "contents":[{
+            "role": "user",
             "parts":[
                 {"text": action.prompt},
                 {
@@ -102,11 +162,11 @@ async fn castg(client: &Client, api_key: &str, webhook_url: &str, core: &Core, a
         }]
     });
 
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-        core.gemini_api_model, api_key
-    );
-    let response: serde_json::Value = client.post(&url).json(&payload).send().await?.json().await?;
+    let mut request = client.post(api.url(&core.gemini_api_model)).json(&payload);
+    if let ApiConfig::AgentPlatform { api_key, .. } = api {
+        request = request.header("x-goog-api-key", api_key);
+    }
+    let response: serde_json::Value = request.send().await?.json().await?;
     if let Some(text) = response["candidates"][0]["content"]["parts"][0]["text"].as_str() {
         match serde_json::from_str::<serde_json::Value>(text) {
             Ok(parsed) => {
@@ -124,15 +184,18 @@ async fn castg(client: &Client, api_key: &str, webhook_url: &str, core: &Core, a
                     let mut content = String::new();
                     if let Some(val) = parsed.get(&msg_config.content_key) {
                         if let Some(arr) = val.as_array() {
-                            let strings: Vec<String> = arr.iter().filter_map(|v| {
-                                v.as_str().map(|s| {
-                                    if msg_config.as_markdown_list {
-                                        format!("- {}", s)
-                                    } else {
-                                        s.to_string()
-                                    }
+                            let strings: Vec<String> = arr
+                                .iter()
+                                .filter_map(|v| {
+                                    v.as_str().map(|s| {
+                                        if msg_config.as_markdown_list {
+                                            format!("- {}", s)
+                                        } else {
+                                            s.to_string()
+                                        }
+                                    })
                                 })
-                            }).collect();
+                                .collect();
                             content = strings.join("\n");
                         } else if let Some(s) = val.as_str() {
                             content = s.to_string();
@@ -173,7 +236,10 @@ async fn castg(client: &Client, api_key: &str, webhook_url: &str, core: &Core, a
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let api_key = env::var("GEMINI_API_KEY").expect("環境変数 GEMINI_API_KEYが空っぽだぞ");
+    let api = ApiConfig::from_env().unwrap_or_else(|message| {
+        eprintln!("{}", message);
+        std::process::exit(1);
+    });
     let webhook_url = env::var("DISCORD_WEBHOOK_URL").expect("環境変数 DISCORD_WEBHOOK_URLが空っぽだぞ");
 
     let args: Vec<String> = env::args().collect();
@@ -189,6 +255,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let client = Client::new();
+    println!("使用API: {}", api.name());
 
     let (tx, mut rx) = mpsc::channel::<usize>(10);
 
@@ -241,12 +308,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let client = client.clone();
-        let api_key = api_key.clone();
+        let api = api.clone();
         let webhook_url = webhook_url.clone();
         let config = Arc::clone(&config);
 
         tokio::spawn(async move {
-            if let Err(e) = castg(&client, &api_key, &webhook_url, &config.core, &config.actions[index]).await {
+            if let Err(e) = castg(&client, &api, &webhook_url, &config.core, &config.actions[index]).await {
                 eprintln!("実行エラー: {}", e);
             }
         });
