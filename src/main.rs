@@ -34,29 +34,18 @@ enum ApiConfig {
 }
 
 impl ApiConfig {
-    fn select(
-        gemini_api_key: Option<String>,
-        agent_platform_api_key: Option<String>,
-        google_cloud_project: Option<String>,
-    ) -> Result<Self, String> {
-        if let Some(api_key) = gemini_api_key.filter(|key| !key.is_empty()) {
+    fn from_env() -> Result<Self, String> {
+        if let Some(api_key) = env::var("GEMINI_API_KEY").ok().filter(|key| !key.is_empty()) {
             return Ok(Self::Gemini { api_key });
         }
-        if let Some(api_key) = agent_platform_api_key.filter(|key| !key.is_empty()) {
-            let project_id = google_cloud_project
+        if let Some(api_key) = env::var("AGENT_PLATFORM_API_KEY").ok().filter(|key| !key.is_empty()) {
+            let project_id = env::var("GOOGLE_CLOUD_PROJECT")
+                .ok()
                 .filter(|project_id| !project_id.is_empty())
                 .ok_or_else(|| "環境変数 GOOGLE_CLOUD_PROJECT が設定されていません".to_string())?;
             return Ok(Self::AgentPlatform { api_key, project_id });
         }
         Err("環境変数 GEMINI_API_KEY か AGENT_PLATFORM_API_KEY のどちらかを設定してください".to_string())
-    }
-
-    fn from_env() -> Result<Self, String> {
-        Self::select(
-            env::var("GEMINI_API_KEY").ok(),
-            env::var("AGENT_PLATFORM_API_KEY").ok(),
-            env::var("GOOGLE_CLOUD_PROJECT").ok(),
-        )
     }
 
     fn name(&self) -> &'static str {
@@ -215,8 +204,6 @@ async fn castg(
             .encode(Unstoppable)
             .map_err(|e| format!("WebPエンコードエラー: {:?}", e))?;
 
-        // fs::write("optimized.webp", &webp).unwrap();
-
         BASE64_STANDARD.encode(&webp)
     };
 
@@ -228,7 +215,8 @@ async fn castg(
             "avatar_url": core.avatar_url,
         }))
         .send()
-        .await?;
+        .await?
+        .error_for_status()?;
 
     let payload = json!({
         "systemInstruction": {
@@ -262,7 +250,7 @@ async fn castg(
     if let ApiConfig::AgentPlatform { api_key, .. } = api {
         request = request.header("x-goog-api-key", api_key);
     }
-    let response: serde_json::Value = request.send().await?.json().await?;
+    let response: serde_json::Value = request.send().await?.error_for_status()?.json().await?;
     let usage = &response["usageMetadata"];
     if usage.is_object() {
         let prompt_tokens = usage["promptTokenCount"].as_u64().unwrap_or(0);
@@ -324,7 +312,8 @@ async fn castg(
                             "avatar_url": core.avatar_url
                         }))
                         .send()
-                        .await?;
+                        .await?
+                        .error_for_status()?;
                 }
             }
             Err(e) => {
@@ -418,10 +407,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     while let Some(index) = rx.recv().await {
         println!("翻訳処理開始");
-
-        if config.actions.get(index).is_none() {
-            continue;
-        }
 
         let client = client.clone();
         let api = api.clone();
